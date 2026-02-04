@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PnL Calendar JSON → Excel</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #020617;
+      --muted: #9ca3af;
+      --text: #e5e7eb;
+      --accent: #2563eb;
+      --danger: #ef4444;
+      --ok: #22c55e;
+      --border: rgba(255,255,255,.08);
+    }
+
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0;
+      padding: 24px;
+    }
+
+    .card {
+      background: var(--card);
+      border-radius: 16px;
+      padding: 28px;
+      width: 100%;
+      max-width: 640px;
+      box-shadow: 0 10px 30px rgba(0,0,0,.4);
+      border: 1px solid var(--border);
+    }
+
+    h1 {
+      margin: 0 0 6px;
+      font-size: 1.35rem;
+      letter-spacing: 0.2px;
+    }
+
+    p {
+      margin: 0;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    .row {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      margin-top: 16px;
+      flex-wrap: wrap;
+    }
+
+    input[type=file] {
+      flex: 1;
+      min-width: 240px;
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,.03);
+      color: var(--text);
+    }
+
+    button {
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: none;
+      background: var(--accent);
+      color: white;
+      font-size: 0.98rem;
+      cursor: pointer;
+      min-width: 160px;
+      font-weight: 600;
+    }
+
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .status {
+      margin-top: 12px;
+      font-size: 0.92rem;
+      color: var(--muted);
+      white-space: pre-wrap;
+    }
+
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--danger); }
+
+    .pillbar {
+      margin-top: 14px;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      font-size: 0.85rem;
+      padding: 6px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,.03);
+      color: var(--text);
+    }
+
+    .hint {
+      margin-top: 14px;
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px dashed var(--border);
+      background: rgba(255,255,255,.02);
+      color: var(--muted);
+      font-size: 0.9rem;
+      line-height: 1.35;
+    }
+
+    code { color: #c7d2fe; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>PnL Calendar JSON → Excel</h1>
+    <p>Upload your PnL Calendar trade log JSON and download a clean <code>.xlsx</code> with multiple sheets.</p>
+
+    <div class="row">
+      <input id="fileInput" type="file" accept=".json,application/json" />
+      <button id="convertBtn" disabled>Convert to Excel</button>
+    </div>
+
+    <div class="pillbar" id="pills" style="display:none"></div>
+    <div class="status" id="status"></div>
+
+    <div class="hint">
+      Designed for the common PnL Calendar export shape:
+      <br/>• <code>{ data: { "YYYY-MM-DD": { trades: [...], notes: "..." } } }</code>
+      <br/>Outputs:
+      <br/>• <b>Trades</b> (one row per trade)
+      <br/>• <b>Daily Summary</b> (one row per day)
+    </div>
+  </div>
+
+  <!-- SheetJS (XLSX) -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const convertBtn = document.getElementById('convertBtn');
+    const statusEl = document.getElementById('status');
+    const pillsEl = document.getElementById('pills');
+
+    let selectedFile = null;
+
+    const dateKeyRe = /^\d{4}-\d{2}-\d{2}$/;
+
+    function setStatus(msg, kind) {
+      statusEl.className = 'status' + (kind ? ` ${kind}` : '');
+      statusEl.textContent = msg;
+    }
+
+    function showPills(items) {
+      if (!items || !items.length) {
+        pillsEl.style.display = 'none';
+        pillsEl.innerHTML = '';
+        return;
+      }
+      pillsEl.style.display = 'flex';
+      pillsEl.innerHTML = items.map(t => `<span class="pill">${escapeHtml(t)}</span>`).join('');
+    }
+
+    function escapeHtml(s) {
+      return String(s)
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#039;');
+    }
+
+    function num(v) {
+      if (v === null || v === undefined || v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    function isPnLCalendarExport(json) {
+      if (!json || typeof json !== 'object') return false;
+      if (!json.data || typeof json.data !== 'object') return false;
+      const keys = Object.keys(json.data);
+      if (keys.length === 0) return false;
+      for (const k of keys) {
+        if (!dateKeyRe.test(k)) continue;
+        const day = json.data[k];
+        if (day && typeof day === 'object' && Array.isArray(day.trades)) return true;
+      }
+      return false;
+    }
+
+    function buildSheetsFromPnLCalendar(json) {
+      const byDate = json.data;
+      const dates = Object.keys(byDate)
+        .filter(k => dateKeyRe.test(k))
+        .sort();
+
+      const tradesRows = [];
+      const dailyRows = [];
+
+      let tradeCount = 0;
+
+      for (const d of dates) {
+        const day = byDate[d] || {};
+        const trades = Array.isArray(day.trades) ? day.trades : [];
+        const notes = (day.notes ?? '').toString();
+
+        let dayPnl = 0;
+        let wins = 0;
+        let losses = 0;
+        let breakeven = 0;
+
+        trades.forEach((t, i) => {
+          const pnl = num(t?.pnl);
+          const sym = (t?.sym ?? '').toString();
+          const dir = (t?.dir ?? '').toString();
+          const setup = (t?.setup ?? '').toString();
+
+          if (pnl !== null) {
+            dayPnl += pnl;
+            if (pnl > 0) wins++;
+            else if (pnl < 0) losses++;
+            else breakeven++;
+          }
+
+          tradesRows.push({
+            Date: d,
+            Trade: i + 1,
+            Symbol: sym,
+            Direction: dir,
+            Setup: setup,
+            PnL: pnl,
+            DayNotes: notes
+          });
+          tradeCount++;
+        });
+
+        dailyRows.push({
+          Date: d,
+          Trades: trades.length,
+          Wins: wins,
+          Losses: losses,
+          Breakeven: breakeven,
+          DayPnL: trades.length ? Number(dayPnl.toFixed(2)) : null,
+          AvgPnLPerTrade: trades.length ? Number((dayPnl / trades.length).toFixed(2)) : null,
+          Notes: notes
+        });
+      }
+
+      return {
+        meta: { days: dates.length, trades: tradeCount },
+        sheets: [
+          { name: 'Trades', rows: tradesRows },
+          { name: 'Daily Summary', rows: dailyRows }
+        ]
+      };
+    }
+
+    function buildGenericSheet(json) {
+      const rows = Array.isArray(json)
+        ? json.map(r => (typeof r === 'object' && r !== null) ? r : { value: r })
+        : [json];
+
+      const normalized = rows.map(r => {
+        const out = {};
+        if (!r || typeof r !== 'object') return { value: r };
+        for (const [k, v] of Object.entries(r)) {
+          out[k] = (v && typeof v === 'object') ? JSON.stringify(v) : v;
+        }
+        return out;
+      });
+
+      return {
+        meta: { days: null, trades: null },
+        sheets: [ { name: 'Sheet1', rows: normalized } ]
+      };
+    }
+
+    function autosizeColumns(ws, rows) {
+      if (!rows || rows.length === 0) return;
+      const headers = Object.keys(rows[0]);
+      const widths = headers.map(h => h.length);
+
+      for (const r of rows) {
+        headers.forEach((h, idx) => {
+          const v = r[h];
+          const s = v === null || v === undefined ? '' : String(v);
+          widths[idx] = Math.max(widths[idx], Math.min(60, s.length));
+        });
+      }
+
+      ws['!cols'] = widths.map(w => ({ wch: Math.max(10, Math.min(60, w + 2)) }));
+    }
+
+    function exportToXlsx(struct, baseName) {
+      const wb = XLSX.utils.book_new();
+
+      for (const sh of struct.sheets) {
+        const rows = sh.rows || [];
+        const ws = XLSX.utils.json_to_sheet(rows);
+        autosizeColumns(ws, rows);
+        XLSX.utils.book_append_sheet(wb, ws, sh.name);
+      }
+
+      XLSX.writeFile(wb, baseName + '.xlsx');
+    }
+
+    fileInput.addEventListener('change', (e) => {
+      selectedFile = e.target.files[0] || null;
+      convertBtn.disabled = !selectedFile;
+      showPills([]);
+      setStatus(selectedFile ? `Selected: ${selectedFile.name}` : '', '');
+    });
+
+    convertBtn.addEventListener('click', () => {
+      if (!selectedFile) return;
+
+      setStatus('Reading JSON…', '');
+      showPills([]);
+
+      const reader = new FileReader();
+
+      reader.onload = () => {
+        try {
+          const json = JSON.parse(reader.result);
+
+          let struct;
+          if (isPnLCalendarExport(json)) {
+            struct = buildSheetsFromPnLCalendar(json);
+            showPills([
+              'Detected: PnL Calendar export',
+              `${struct.meta.days} days`,
+              `${struct.meta.trades} trades`,
+              'Sheets: Trades, Daily Summary'
+            ]);
+          } else {
+            struct = buildGenericSheet(json);
+            showPills(['Fallback mode', `Sheets: ${struct.sheets.length}`]);
+          }
+
+          const outName = (selectedFile.name.replace(/\.json$/i, '') || 'output') + '_excel';
+          exportToXlsx(struct, outName);
+          setStatus('Excel file generated and downloaded.', 'ok');
+        } catch (err) {
+          console.error(err);
+          setStatus('Failed to parse JSON or build sheets. Make sure the file is valid JSON.', 'err');
+        }
+      };
+
+      reader.onerror = () => {
+        setStatus('Failed to read the file.', 'err');
+      };
+
+      reader.readAsText(selectedFile);
+    });
+  </script>
+</body>
+</html>
